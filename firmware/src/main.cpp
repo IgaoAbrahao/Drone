@@ -1,70 +1,55 @@
 // =====================================================================
-// Rádio DIY — firmware v0.2 — Etapa 1 (conclusão): sticks -> valores CRSF
+// Rádio DIY — firmware v0.3 — Etapa 2: montar e enviar o quadro CRSF
 //
 // O que este código faz:
-//   1. Lê os 4 eixos dos 2 joysticks KY-023 (ADC do ESP32, 0..4095).
-//   2. Corrige o sentido dos eixos Y (nos seus joysticks, "cima" dava 0).
-//   3. Mede o centro de cada eixo ao ligar (o ADC do ESP32 não é linear:
-//      o meio físico lê ~1820, e não 2048).
-//   4. Converte para a faixa CRSF: 172 (mín) / 992 (centro) / 1811 (máx),
-//      com zona morta no centro.
-//   5. Mostra na serial os 4 canais já no formato que o Betaflight espera.
+//   1. (igual à v0.2) Lê os 4 eixos dos joysticks e converte para 172..1811.
+//   2. Monta o quadro CRSF de 26 bytes (16 canais) e o envia pela UART2
+//      a cada 4 ms (250 quadros por segundo).
+//   3. TESTE INTERNO: um jumper liga o pino TX ao pino RX do MESMO ESP32.
+//      Ele lê de volta os bytes que acabou de enviar, confere o CRC e mostra
+//      os canais no monitor. Assim vemos o quadro sem comprar nada.
+//   4. No boot roda um AUTOTESTE: compara o quadro "tudo em 992" com o quadro
+//      de referência que você calculou à mão, e o CRC de "123456789" com 0xBC.
 //
-// Ainda NÃO envia CRSF para o módulo (isso é a Etapa 2).
+// Ainda NÃO fala com o módulo ELRS (isso vem quando ele chegar).
+//
+// LIGAÇÃO DESTE TESTE (USB desconectado ao mexer na fiação):
+//   um jumper entre D26 (TX) e D25 (RX) — são pinos vizinhos na fileira de cima.
 // =====================================================================
 #include <Arduino.h>
+#include "crsf.h"
 
 // ---------------------------------------------------------------------
-// Alimentação dos joysticks
-// O pino 3V3 do ESP32 ficou inacessível na protoboard, então o GPIO27 em
-// HIGH faz o papel de fonte de 3,3 V (consome ~1,3 mA, bem abaixo do limite
-// de ~40 mA do pino). Solução SÓ para teste; no rádio final usa-se o 3V3.
+// Joysticks (igual à v0.2)
 // ---------------------------------------------------------------------
-const int PIN_FONTE_JOYSTICKS = 27;
-
-// ---------------------------------------------------------------------
-// Eixos. Usamos GPIO32–39 porque são ADC1 (funciona com Wi-Fi/BT ligados;
-// o ADC2 não funciona quando o Wi-Fi está ativo).
-// ---------------------------------------------------------------------
+const int PIN_FONTE_JOYSTICKS = 27;   // GPIO27 = fonte de 3,3 V dos joysticks (só no teste)
 const int NUM_EIXOS = 4;
 const int PINOS[NUM_EIXOS]      = {34, 35, 32, 33};
 const char* NOMES[NUM_EIXOS]    = {"J1x", "J1y", "J2x", "J2y"};
-
-// Medido por você: nos eixos Y, cima = 0 e baixo = 4095. O padrão de rádio
-// exige cima = valor ALTO, então esses dois são invertidos.
 const bool INVERTIDO[NUM_EIXOS] = {false, true, false, true};
 
-// ---------------------------------------------------------------------
-// Qual eixo vai para qual função (Mode 2: stick esquerdo = throttle/yaw,
-// direito = pitch/roll). Se o seu J1 for o stick DIREITO, ou se quiser
-// Mode 1, é só trocar estes quatro números — o resto do código não muda.
-// Índices: 0=J1x, 1=J1y, 2=J2x, 3=J2y
-// ---------------------------------------------------------------------
-const int EIXO_ROLL     = 2;   // J2x
-const int EIXO_PITCH    = 3;   // J2y
-const int EIXO_THROTTLE = 1;   // J1y
-const int EIXO_YAW      = 0;   // J1x
+// Qual eixo vira qual função (Mode 2). 0=J1x, 1=J1y, 2=J2x, 3=J2y
+const int EIXO_ROLL = 2, EIXO_PITCH = 3, EIXO_THROTTLE = 1, EIXO_YAW = 0;
+
+const int AMOSTRAS = 16;
+const int ADC_MAX = 4095;
+const int CRSF_MIN = 172, CRSF_MID = 992, CRSF_MAX = 1811;
+const int ZONA_MORTA = 40;
+const int MARGEM_FIM = 100;
+const int CENTRO_PADRAO = 1820;
+int centro[NUM_EIXOS];
 
 // ---------------------------------------------------------------------
-// Constantes de conversão
+// Serial do CRSF (UART2)
+// Escolhemos pinos da fileira de CIMA do ESP32, que é a que dá para alcançar na
+// protoboard. A UART do ESP32 aceita qualquer pino de saída (matriz de pinos).
+// Evitamos D12 (afeta o boot) e D14 (emite um pulso ao ligar).
 // ---------------------------------------------------------------------
-const int AMOSTRAS    = 16;     // média de várias leituras: reduz o ruído do ADC
-const int ADC_MAX     = 4095;   // 12 bits
-const int CRSF_MIN    = 172;    // valores fixos do protocolo CRSF
-const int CRSF_MID    = 992;
-const int CRSF_MAX    = 1811;
-const int ZONA_MORTA  = 40;     // ±40 contagens ao redor do centro viram "parado"
-                                // (absorve ruído e folga do potenciômetro)
-const int MARGEM_FIM  = 100;    // o ADC satura perto de 0 e 4095; tratamos esses
-                                // 100 últimos como "fim de curso" para que o valor
-                                // CRSF máximo seja realmente alcançável
-const int CENTRO_PADRAO = 1820; // usado se a medição do centro parecer errada
+const int PIN_CRSF_TX = 26;
+const int PIN_CRSF_RX = 25;           // só usado no teste interno
+const uint32_t BAUD_CRSF = 115200;    // primeiro teste; o módulo aceita 400000 depois
+const uint32_t PERIODO_US = 4000;     // 4 ms entre quadros = 250 Hz
 
-int centro[NUM_EIXOS];          // centro medido de cada eixo (já após inversão)
-
-// Lê um eixo (média de AMOSTRAS leituras) e já aplica a inversão.
-// Invertemos o valor BRUTO (4095 - v) para que, a partir daqui, todo o resto
-// do código trate "mais alto = cima/direita" sem casos especiais.
 int lerEixo(int i) {
   uint32_t soma = 0;
   for (int k = 0; k < AMOSTRAS; k++) soma += analogRead(PINOS[i]);
@@ -72,83 +57,147 @@ int lerEixo(int i) {
   return INVERTIDO[i] ? (ADC_MAX - v) : v;
 }
 
-// Mede o centro de cada eixo ao ligar, com os sticks SOLTOS.
-// Por que medir em vez de fixar um número: cada potenciômetro tem seu centro
-// (você viu 1838, 1827, 1808, 1820) e isso muda um pouco com a montagem.
 void medirCentros() {
   for (int i = 0; i < NUM_EIXOS; i++) {
     uint32_t soma = 0;
     for (int k = 0; k < 64; k++) { soma += lerEixo(i); delay(3); }
     int c = soma / 64;
-
-    // Proteção: se alguém estava segurando o stick ao ligar, o centro sai
-    // absurdo. Nesse caso volta ao valor padrão (também invertido se for o caso).
     int padrao = INVERTIDO[i] ? (ADC_MAX - CENTRO_PADRAO) : CENTRO_PADRAO;
     if (c < 1500 || c > 2600) c = padrao;
     centro[i] = c;
   }
 }
 
-// Converte uma leitura (0..4095, já com sentido correto) para 172..1811.
-//
-// Por que DOIS trechos (acima e abaixo do centro) e não uma regra de três só:
-// o centro está em ~1820, e não no meio de 0..4095 (2048). Os dois lados têm
-// cursos diferentes (~1700 contagens para baixo, ~2100 para cima). Se usássemos
-// uma conversão única, o stick chegaria ao máximo antes de chegar ao mínimo.
-// Tratando cada lado separadamente, ambos vão de 992 até a ponta do CRSF.
 int converter(int v, int c) {
-  int d = v - c;                         // distância ao centro
+  int d = v - c;
   if (abs(d) <= ZONA_MORTA) return CRSF_MID;
-
   float saida;
   if (d > 0) {
-    // trecho de cima/direita: de (c + zona morta) até (4095 - margem)
     float alcance = (ADC_MAX - MARGEM_FIM) - (c + ZONA_MORTA);
     saida = CRSF_MID + (float)(d - ZONA_MORTA) / alcance * (CRSF_MAX - CRSF_MID);
   } else {
-    // trecho de baixo/esquerda: de (c - zona morta) até (0 + margem)
     float alcance = (c - ZONA_MORTA) - MARGEM_FIM;
     saida = CRSF_MID - (float)(-d - ZONA_MORTA) / alcance * (CRSF_MID - CRSF_MIN);
   }
-  // constrain: garante que nunca passa de 172..1811 (o CRSF não aceita fora disso)
   return constrain((int)saida, CRSF_MIN, CRSF_MAX);
+}
+
+// ---------------------------------------------------------------------
+// AUTOTESTE no boot.
+// Por que existe: no teste interno, o mesmo código que MONTA o quadro também
+// o CONFERE. Se o polinômio do CRC estivesse errado, os dois lados errariam
+// igual e o teste passaria assim mesmo. Então comparamos com valores que NÃO
+// vêm deste código: o quadro de referência (calculado à mão e conferido no
+// crsf.py) e o valor padrão de verificação do CRC-8/DVB-S2 (0xBC).
+// ---------------------------------------------------------------------
+bool autoteste() {
+  bool ok = true;
+
+  // 1) CRC padrão de verificação
+  uint8_t crc = crsf_crc8((const uint8_t*)"123456789", 9);
+  if (crc != 0xBC) { Serial.printf("AUTOTESTE FALHOU: crc8=0x%02X (esperado 0xBC)\n", crc); ok = false; }
+
+  // 2) Quadro de referência: 16 canais em 992 (endereço 0xEE; o CRC é o mesmo do 0xC8)
+  static const uint8_t REFERENCIA[CRSF_TAM_QUADRO] = {
+    0xEE, 0x18, 0x16, 0xE0, 0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C,
+    0xE0, 0x03, 0x1F, 0xF8, 0xC0, 0x07, 0x3E, 0xF0, 0x81, 0x0F, 0x7C, 0xAD };
+  uint16_t canais[CRSF_NUM_CANAIS];
+  for (int i = 0; i < CRSF_NUM_CANAIS; i++) canais[i] = CRSF_MID;
+  uint8_t quadro[CRSF_TAM_QUADRO];
+  crsf_montar_quadro(canais, quadro);
+  if (memcmp(quadro, REFERENCIA, CRSF_TAM_QUADRO) != 0) {
+    Serial.println("AUTOTESTE FALHOU: quadro 'tudo 992' diferente da referência");
+    ok = false;
+  }
+  if (ok) Serial.println("AUTOTESTE: ok (CRC e quadro de referência conferem)");
+  return ok;
+}
+
+// ---------------------------------------------------------------------
+// Leitura de volta (teste interno): remonta quadros a partir dos bytes que
+// chegam no RX. O quadro começa com o byte de endereço; o 2º byte diz quantos
+// bytes faltam. Quando o quadro está completo, o CRC decide se vale.
+// ---------------------------------------------------------------------
+uint32_t quadrosOk = 0, quadrosRuins = 0;
+uint16_t ultimosCanais[CRSF_NUM_CANAIS];
+
+void processarRecebidos() {
+  static uint8_t buf[64];
+  static int n = 0;
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+    if (n == 0 && b != CRSF_ENDERECO_MODULO) continue;     // espera o início do quadro
+    buf[n++] = b;
+    if (n == 2 && (buf[1] < 2 || buf[1] > 62)) { n = 0; quadrosRuins++; continue; }  // tamanho absurdo
+    if (n >= 2 && n == buf[1] + 2) {                        // quadro completo
+      if (crsf_ler_quadro(buf, n, ultimosCanais)) quadrosOk++; else quadrosRuins++;
+      n = 0;
+    }
+  }
 }
 
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.println();
+  autoteste();
 
   pinMode(PIN_FONTE_JOYSTICKS, OUTPUT);
-  digitalWrite(PIN_FONTE_JOYSTICKS, HIGH);  // liga a fonte ANTES de ler
-  delay(300);                               // deixa a tensão estabilizar
-
+  digitalWrite(PIN_FONTE_JOYSTICKS, HIGH);
+  delay(300);
   analogReadResolution(12);
-  analogSetAttenuation(ADC_11db);           // faixa de leitura até ~3,3 V
+  analogSetAttenuation(ADC_11db);
 
-  Serial.println();
   Serial.println("Solte os sticks: medindo o centro...");
   medirCentros();
 
-  Serial.print("Centros: ");
-  for (int i = 0; i < NUM_EIXOS; i++) Serial.printf("%s=%d ", NOMES[i], centro[i]);
-  Serial.println();
-  Serial.println("Canais CRSF (ordem AETR): Roll Pitch Throttle Yaw");
+  // begin(baud, formato, RX, TX). 8N1 = 8 bits, sem paridade, 1 stop bit (o CRSF usa isso).
+  Serial2.begin(BAUD_CRSF, SERIAL_8N1, PIN_CRSF_RX, PIN_CRSF_TX);
+  Serial.println("Enviando CRSF em D26. Jumper D26 -> D25 para o teste interno.");
+  Serial.println("Linha: R P T Y (recebidos de volta) | ok/ruins | envios por segundo");
 }
 
 void loop() {
-  static uint32_t ultimoPrint = 0;
+  static uint32_t proximoEnvio = micros();
+  static uint32_t enviados = 0, enviadosJanela = 0, ultimaJanela = 0, ultimoPrint = 0;
+  static uint16_t canais[CRSF_NUM_CANAIS] = {0};
 
-  // Converte todos os eixos
+  // Canais 5..16 ainda sem comando físico: ficam parados em 992 (centro).
+  if (canais[0] == 0) for (int i = 0; i < CRSF_NUM_CANAIS; i++) canais[i] = CRSF_MID;
+
+  // Lê os sticks e atualiza os 4 primeiros canais (ordem AETR: Roll, Pitch, Throttle, Yaw)
   int crsf[NUM_EIXOS];
-  for (int i = 0; i < NUM_EIXOS; i++) {
-    crsf[i] = converter(lerEixo(i), centro[i]);
+  for (int i = 0; i < NUM_EIXOS; i++) crsf[i] = converter(lerEixo(i), centro[i]);
+  canais[0] = crsf[EIXO_ROLL];
+  canais[1] = crsf[EIXO_PITCH];
+  canais[2] = crsf[EIXO_THROTTLE];
+  canais[3] = crsf[EIXO_YAW];
+
+  // Envio: só quando chegou a hora. Comparar "micros() - proximoEnvio" com sinal
+  // evita erro quando o contador de microssegundos dá a volta.
+  if ((int32_t)(micros() - proximoEnvio) >= 0) {
+    proximoEnvio += PERIODO_US;       // soma o período fixo (e não "agora + período"): sem acumular atraso
+    uint8_t quadro[CRSF_TAM_QUADRO];
+    crsf_montar_quadro(canais, quadro);
+    Serial2.write(quadro, CRSF_TAM_QUADRO);
+    enviados++;
+    enviadosJanela++;
   }
 
-  // Imprime a cada 100 ms (imprimir a cada volta travaria o loop)
+  processarRecebidos();
+
+  // Monitor a cada 200 ms (imprimir a cada volta atrasaria o envio)
   uint32_t agora = millis();
-  if (agora - ultimoPrint >= 100) {
+  static float porSegundo = 0;                 // taxa real de envio, recalculada a cada 1 s
+  if (agora - ultimaJanela >= 1000) {
+    porSegundo = enviadosJanela * 1000.0f / (agora - ultimaJanela);
+    enviadosJanela = 0;
+    ultimaJanela = agora;
+  }
+  if (agora - ultimoPrint >= 200) {
     ultimoPrint = agora;
-    Serial.printf("R=%4d  P=%4d  T=%4d  Y=%4d\n",
-                  crsf[EIXO_ROLL], crsf[EIXO_PITCH],
-                  crsf[EIXO_THROTTLE], crsf[EIXO_YAW]);
+    Serial.printf("R=%4d P=%4d T=%4d Y=%4d | ok=%lu ruins=%lu | %.0f env/s\n",
+                  ultimosCanais[0], ultimosCanais[1], ultimosCanais[2], ultimosCanais[3],
+                  (unsigned long)quadrosOk, (unsigned long)quadrosRuins, porSegundo);
   }
 }
