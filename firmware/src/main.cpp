@@ -75,7 +75,7 @@ const uint32_t PERIODO_US = 4000;     // 4 ms entre quadros = 250 Hz
 //
 // Nos testes, cada "chave" é um jumper entre o pino e o GND.
 // ---------------------------------------------------------------------
-const int PIN_ARMAR      = 4;
+const int PIN_ARMAR      = 14;
 const int PIN_MODO_A     = 16;   // chave de 3 posições: lado A fecha este pino
 const int PIN_MODO_B     = 17;   // lado B fecha este; no meio nenhum fecha
 const int PIN_BIPE       = 18;
